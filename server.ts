@@ -49,6 +49,11 @@ async function startServer(): Promise<void> {
 
   app.use('/api', createApiRouter());
 
+  // Prevent unknown /api/* paths from falling through to SPA index.html
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   // Centralized API error handler
   app.use('/api', (err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error('[API Error]', err.message);

@@ -1,6 +1,8 @@
 {
-  "name": "Facet64 — 64-Type Personality Assessment Platform",
+  "name": "Neuro85 — 64-Type Personality Assessment Platform",
   "description": "Explore six behavioral preference dimensions and 64 structured personality profiles through a deterministic psychometric assessment, compatibility analysis, and personal development reports.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

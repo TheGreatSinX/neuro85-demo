@@ -5,6 +5,7 @@ import type {
   ScoringConfig,
 } from '../shared/framework.ts';
 import type { ProfileOverride } from '../shared/profiles64.ts';
+import { handleStaticFallbackRequest } from './staticFallback.ts';
 
 export interface UserProfile {
   id: string;
@@ -84,6 +85,12 @@ export interface AdminOverviewPayload {
   }>;
 }
 
+let staticPreviewDetected = false;
+
+export function isStaticPreviewMode(): boolean {
+  return staticPreviewDetected;
+}
+
 class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -101,6 +108,12 @@ export async function apiRequest<T>(
     assessmentSecret?: string | null;
   } = {}
 ): Promise<T> {
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+
+  if (staticPreviewDetected) {
+    return handleStaticFallbackRequest<T>(cleanPath, options);
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -111,11 +124,21 @@ export async function apiRequest<T>(
     headers['X-Assessment-Secret'] = options.assessmentSecret;
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(cleanPath, {
     method: options.method ?? 'GET',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
+
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+
+  // If a static preview host responds with 405 Method Not Allowed or HTML SPA fallback
+  // instead of Express JSON, switch cleanly to the in-browser development sandbox.
+  if (res.status === 405 || !isJson) {
+    staticPreviewDetected = true;
+    return handleStaticFallbackRequest<T>(cleanPath, options);
+  }
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {

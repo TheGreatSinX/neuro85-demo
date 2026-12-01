@@ -22,6 +22,7 @@ import {
 import { useApp } from '../context/AppContext.tsx';
 import {
   apiRequest,
+  isStaticPreviewMode,
   type AdminOverviewPayload,
   type UserProfile,
 } from '../lib/api.ts';
@@ -164,6 +165,12 @@ export const AdminPage: React.FC = () => {
                 No administrator has been configured yet. Create the initial administrator credential below to unlock question bank, scoring, and profile management. This route locks automatically once claimed.
               </p>
             </div>
+
+            {isStaticPreviewMode() && (
+              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-relaxed">
+                Static Preview Mode: This hosted preview does not run the Node.js backend, so admin setup and changes operate in an in-memory browser session rather than persistent database storage.
+              </div>
+            )}
 
             {claimError && (
               <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
@@ -432,6 +439,12 @@ export const AdminPage: React.FC = () => {
           Signed in as <strong className="text-slate-900">{user.email}</strong>
         </div>
       </div>
+
+      {isStaticPreviewMode() && (
+        <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+          Static Preview Mode: Changes made here are simulated in browser memory because this URL is serving static files without the Express/SQLite server.
+        </div>
+      )}
 
       {/* Tab Navigation */}
       <div className="flex flex-wrap gap-1 p-1 bg-slate-100 rounded-xl border border-slate-200">
