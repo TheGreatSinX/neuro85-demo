@@ -8,6 +8,7 @@ export interface VerifiedFirebaseIdentity {
   email: string;
   emailVerified: boolean;
   name?: string;
+  isAdminClaim?: boolean;
 }
 
 export type FirebaseTokenVerifier = (
@@ -16,32 +17,46 @@ export type FirebaseTokenVerifier = (
 
 interface FirebaseAppletConfig {
   projectId?: string;
+  firestoreDatabaseId?: string;
 }
 
 let cachedAdminApp: App | null = null;
+let cachedConfig: FirebaseAppletConfig | null | undefined;
 
-function readConfiguredProjectId(): string | null {
+function readFirebaseConfig(): FirebaseAppletConfig | null {
+  if (cachedConfig !== undefined) return cachedConfig;
   const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (!fs.existsSync(configPath)) return null;
+  if (!fs.existsSync(configPath)) {
+    cachedConfig = null;
+    return null;
+  }
   try {
     const raw = fs.readFileSync(configPath, 'utf8');
     const parsed = JSON.parse(raw) as FirebaseAppletConfig;
     const projectId = parsed.projectId?.trim();
-    if (!projectId || projectId === 'remixed-project-id') return null;
-    return projectId;
+    if (!projectId || projectId === 'remixed-project-id') {
+      cachedConfig = null;
+      return null;
+    }
+    cachedConfig = {
+      projectId,
+      firestoreDatabaseId: parsed.firestoreDatabaseId?.trim() || '(default)',
+    };
+    return cachedConfig;
   } catch {
+    cachedConfig = null;
     return null;
   }
 }
 
 function getFirebaseAdminApp(): App | null {
   if (cachedAdminApp) return cachedAdminApp;
-  const projectId = readConfiguredProjectId();
-  if (!projectId) return null;
+  const config = readFirebaseConfig();
+  if (!config?.projectId) return null;
 
   cachedAdminApp = getApps().length
     ? getApp()
-    : initializeApp({ projectId });
+    : initializeApp({ projectId: config.projectId });
   return cachedAdminApp;
 }
 
@@ -55,13 +70,46 @@ export async function verifyFirebaseIdToken(
     // Verifying an ID token without checkRevoked requires no IAM permissions and works across projects.
     const decoded = await getAuth(adminApp).verifyIdToken(idToken);
     if (!decoded.uid || !decoded.email) return null;
+    const isAdminClaim = decoded.admin === true || decoded.role === 'admin';
     return {
       uid: decoded.uid,
       email: decoded.email.toLowerCase(),
       emailVerified: Boolean(decoded.email_verified),
       name: typeof decoded.name === 'string' ? decoded.name : undefined,
+      isAdminClaim,
     };
   } catch {
     return null;
+  }
+}
+
+export async function verifyFirestoreAdminDoc(
+  uid: string,
+  idToken: string
+): Promise<boolean> {
+  const config = readFirebaseConfig();
+  if (!config?.projectId || !uid || !idToken) return false;
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) return false;
+
+  const databaseId = config.firestoreDatabaseId || '(default)';
+  const endpoint = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    config.projectId
+  )}/databases/${encodeURIComponent(databaseId)}/documents/admins/${encodeURIComponent(uid)}`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2000);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
   }
 }

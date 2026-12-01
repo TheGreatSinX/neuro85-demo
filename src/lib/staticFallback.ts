@@ -91,17 +91,21 @@ function decodeFirebaseJwtPayload(token?: string | null): SimUser | null {
     if (!uid || !email) return null;
 
     let existing = simState.users.find((u) => u.id === uid || u.email === email);
+    const hasAdminClaim =
+      json.email_verified === true && (json.admin === true || json.role === 'admin');
     if (!existing) {
       const now = new Date().toISOString();
       existing = {
         id: uid,
         email,
         name: String(json.name || email.split('@')[0] || 'Member'),
-        role: 'user',
+        role: hasAdminClaim ? 'admin' : 'user',
         consentAcceptedAt: null,
         createdAt: now,
       };
       simState.users.push(existing);
+    } else if (hasAdminClaim && existing.role !== 'admin') {
+      existing.role = 'admin';
     }
     return existing;
   } catch {
@@ -143,21 +147,18 @@ export async function handleStaticFallbackRequest<T>(
     } as T;
   }
 
-  if (path === '/api/auth/admin-status' && method === 'GET') {
-    return {
-      hasAdmin: simState.users.some((u) => u.role === 'admin'),
-      envPasscodeConfigured: false,
-      adminAuthMode: 'firebase-google',
-    } as T;
-  }
-
-  if (path === '/api/auth/claim-admin' && method === 'POST') {
+  if (path === '/api/admin/verify-session' && (method === 'GET' || method === 'POST')) {
     if (!currentUser) throw new Error('Authentication required.');
-    if (simState.users.some((u) => u.role === 'admin')) {
-      throw new Error('An administrator account has already been configured.');
+    if (currentUser.role !== 'admin') {
+      throw new Error(
+        'Administrator privileges required. Static preview sandbox cannot validate backend environment ADMIN_EMAIL.'
+      );
     }
-    currentUser.role = 'admin';
-    return { user: toPublicUser(currentUser) } as T;
+    return {
+      authorized: true,
+      verificationMethod: 'firebase-custom-claim',
+      user: toPublicUser(currentUser),
+    } as T;
   }
 
   if (path === '/api/auth/firebase-sync' && method === 'POST') {

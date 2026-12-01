@@ -4,6 +4,7 @@ import test from 'node:test';
 import express from 'express';
 import { initDatabase, db } from '../server/db.ts';
 import { createApiRouter } from '../server/routes.ts';
+import { getClientIp } from '../server/security.ts';
 import type { VerifiedFirebaseIdentity } from '../server/firebaseAdmin.ts';
 import { DEFAULT_QUESTIONS } from '../src/shared/framework.ts';
 
@@ -14,6 +15,8 @@ const createdAssessmentIds: string[] = [];
 
 const testTokens = new Map<string, VerifiedFirebaseIdentity>();
 
+const testFirestoreAdmins = new Set<string>();
+
 test.before(async () => {
   initDatabase();
   const app = express();
@@ -22,6 +25,7 @@ test.before(async () => {
     '/api',
     createApiRouter({
       verifyIdToken: async (idToken: string) => testTokens.get(idToken) ?? null,
+      checkFirestoreAdmin: async (uid: string) => testFirestoreAdmins.has(uid),
     })
   );
 
@@ -155,49 +159,156 @@ test('Firebase Auth provisioning, RBAC enforcement, data export, and account del
   assert.equal(rowAfterDel, undefined);
 });
 
-test('First-run admin claim requires verified authentication and locks once claimed', async () => {
-  const adminUid = `fb-admin-${Date.now()}`;
-  const adminToken = `mock-admin-token-${Date.now()}`;
-  const secondUid = `fb-second-${Date.now()}`;
-  const secondToken = `mock-second-token-${Date.now()}`;
+test('Server-side admin verification enforces custom claims, ADMIN_EMAIL, or Firestore admin doc and blocks legacy claim-admin', async () => {
+  const previousAdminEmail = process.env.ADMIN_EMAIL;
+  const stamp = Date.now();
 
-  testTokens.set(adminToken, {
-    uid: adminUid,
-    email: `admin-${Date.now()}@example.com`,
-    emailVerified: true,
-    name: 'Initial Admin',
-  });
-  testTokens.set(secondToken, {
-    uid: secondUid,
-    email: `second-${Date.now()}@example.com`,
-    emailVerified: true,
-    name: 'Second User',
-  });
-  createdUserIds.push(adminUid, secondUid);
+  const claimUserUid = `fb-claim-admin-${stamp}`;
+  const claimUserToken = `mock-claim-admin-token-${stamp}`;
+  const envUserUid = `fb-env-admin-${stamp}`;
+  const envUserToken = `mock-env-admin-token-${stamp}`;
+  const unverifiedEnvUid = `fb-unverified-env-${stamp}`;
+  const unverifiedEnvToken = `mock-unverified-env-token-${stamp}`;
+  const firestoreAdminUid = `fb-fs-admin-${stamp}`;
+  const firestoreAdminToken = `mock-fs-admin-token-${stamp}`;
+  const regularUid = `fb-regular-${stamp}`;
+  const regularToken = `mock-regular-token-${stamp}`;
 
-  const existingFirebaseAdmins = (
-    db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin' AND firebase_uid IS NOT NULL").get() as {
-      count: number;
+  const designatedEmail = `designated-admin-${stamp}@example.com`;
+
+  testTokens.set(claimUserToken, {
+    uid: claimUserUid,
+    email: `claim-${stamp}@example.com`,
+    emailVerified: true,
+    name: 'Custom Claim Admin',
+    isAdminClaim: true,
+  });
+  testTokens.set(envUserToken, {
+    uid: envUserUid,
+    email: designatedEmail,
+    emailVerified: true,
+    name: 'Env Admin',
+  });
+  testTokens.set(unverifiedEnvToken, {
+    uid: unverifiedEnvUid,
+    email: designatedEmail,
+    emailVerified: false,
+    name: 'Unverified Env Spoof',
+  });
+  testTokens.set(firestoreAdminToken, {
+    uid: firestoreAdminUid,
+    email: `fs-admin-${stamp}@example.com`,
+    emailVerified: true,
+    name: 'Firestore Admin',
+  });
+  testTokens.set(regularToken, {
+    uid: regularUid,
+    email: `regular-${stamp}@example.com`,
+    emailVerified: true,
+    name: 'Regular User',
+  });
+
+  testFirestoreAdmins.add(firestoreAdminUid);
+  createdUserIds.push(claimUserUid, envUserUid, unverifiedEnvUid, firestoreAdminUid, regularUid);
+
+  try {
+    // Legacy claim-admin endpoint must no longer exist
+    const legacyClaimRes = await fetch(`${baseUrl}/api/auth/claim-admin`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${regularToken}` },
+    });
+    assert.equal(legacyClaimRes.status, 404);
+
+    // Unauthenticated verify-session must fail (401)
+    const unauthVerify = await fetch(`${baseUrl}/api/admin/verify-session`, { method: 'POST' });
+    assert.equal(unauthVerify.status, 401);
+
+    // Standard verified non-admin user must be denied (403)
+    const regularVerify = await fetch(`${baseUrl}/api/admin/verify-session`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${regularToken}` },
+    });
+    assert.equal(regularVerify.status, 403);
+
+    // Verified Firebase custom claim succeeds
+    const claimVerify = await fetch(`${baseUrl}/api/admin/verify-session`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${claimUserToken}` },
+    });
+    assert.equal(claimVerify.status, 200);
+    const claimJson = (await claimVerify.json()) as {
+      authorized: boolean;
+      verificationMethod: string;
+      user: { role: string };
+    };
+    assert.equal(claimJson.authorized, true);
+    assert.equal(claimJson.verificationMethod, 'firebase-custom-claim');
+    assert.equal(claimJson.user.role, 'admin');
+
+    // Designated ADMIN_EMAIL succeeds only when emailVerified is true
+    process.env.ADMIN_EMAIL = designatedEmail;
+    const unverifiedVerify = await fetch(`${baseUrl}/api/admin/verify-session`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${unverifiedEnvToken}` },
+    });
+    assert.equal(unverifiedVerify.status, 403);
+
+    const envVerify = await fetch(`${baseUrl}/api/admin/verify-session`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${envUserToken}` },
+    });
+    assert.equal(envVerify.status, 200);
+    const envJson = (await envVerify.json()) as {
+      authorized: boolean;
+      verificationMethod: string;
+      user: { role: string };
+    };
+    assert.equal(envJson.authorized, true);
+    assert.equal(envJson.verificationMethod, 'env-admin-email');
+    assert.equal(envJson.user.role, 'admin');
+
+    // Secure Firestore /admins/{uid} verification succeeds
+    const fsVerify = await fetch(`${baseUrl}/api/admin/verify-session`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${firestoreAdminToken}` },
+    });
+    assert.equal(fsVerify.status, 200);
+    const fsJson = (await fsVerify.json()) as {
+      authorized: boolean;
+      verificationMethod: string;
+      user: { role: string };
+    };
+    assert.equal(fsJson.authorized, true);
+    assert.equal(fsJson.verificationMethod, 'firestore-admin-doc');
+    assert.equal(fsJson.user.role, 'admin');
+  } finally {
+    testFirestoreAdmins.delete(firestoreAdminUid);
+    if (previousAdminEmail === undefined) {
+      delete process.env.ADMIN_EMAIL;
+    } else {
+      process.env.ADMIN_EMAIL = previousAdminEmail;
     }
-  ).count;
-
-  if (existingFirebaseAdmins === 0) {
-    // Unauthenticated claim must fail (401)
-    const unauthClaim = await fetch(`${baseUrl}/api/auth/claim-admin`, { method: 'POST' });
-    assert.equal(unauthClaim.status, 401);
-
-    // First authenticated user claims admin
-    const claimRes = await fetch(`${baseUrl}/api/auth/claim-admin`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${adminToken}` },
-    });
-    assert.equal(claimRes.status, 200);
-
-    // Second user attempting to claim admin is blocked (403)
-    const secondClaim = await fetch(`${baseUrl}/api/auth/claim-admin`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${secondToken}` },
-    });
-    assert.equal(secondClaim.status, 403);
   }
+});
+
+test('API responses enforce Cloudflare CDN cache-bypass headers and safe CF-Connecting-IP parsing', async () => {
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  assert.equal(healthRes.status, 200);
+  assert.match(healthRes.headers.get('cache-control') || '', /no-store/);
+  assert.equal(healthRes.headers.get('cloudflare-cdn-cache-control'), 'no-store');
+  assert.equal(healthRes.headers.get('cdn-cache-control'), 'no-store');
+
+  const validReq = {
+    headers: { 'cf-ray': '8a12345-SIN', 'cf-connecting-ip': '203.0.113.42' },
+    ip: '172.68.1.10',
+    socket: { remoteAddress: '172.68.1.10' },
+  } as unknown as express.Request;
+  assert.equal(getClientIp(validReq), '203.0.113.42');
+
+  const spoofedReq = {
+    headers: { 'cf-ray': '8a12345-SIN', 'cf-connecting-ip': 'not-an-ip-address' },
+    ip: '172.68.1.10',
+    socket: { remoteAddress: '172.68.1.10' },
+  } as unknown as express.Request;
+  assert.equal(getClientIp(spoofedReq), '172.68.1.10');
 });

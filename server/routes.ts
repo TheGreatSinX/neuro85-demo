@@ -3,15 +3,19 @@ import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
 import { db } from './db.ts';
 import {
+  apiNoStoreHeaders,
   createAttachOptionalUser,
   createRateLimiter,
   generateOpaqueToken,
   hashToken,
   recordAuditLog,
-  requireAdmin,
   requireAuth,
   type AuthedRequest,
 } from './security.ts';
+import {
+  verifyServerAdminSession,
+  type FirestoreAdminChecker,
+} from './adminAuth.ts';
 import {
   verifyFirebaseIdToken,
   type FirebaseTokenVerifier,
@@ -106,9 +110,37 @@ function loadSiteSettingsMap(): Record<string, string> {
 
 export function createApiRouter(options?: {
   verifyIdToken?: FirebaseTokenVerifier;
+  checkFirestoreAdmin?: FirestoreAdminChecker;
 }): express.Router {
   const router = express.Router();
+  router.use(apiNoStoreHeaders);
   router.use(createAttachOptionalUser(options?.verifyIdToken ?? verifyFirebaseIdToken));
+
+  const requireVerifiedAdmin = async (
+    req: AuthedRequest,
+    res: Response,
+    next: express.NextFunction
+  ): Promise<void> => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const verification = await verifyServerAdminSession({
+      user: req.user,
+      identity: req.firebaseIdentity,
+      rawIdToken: req.rawIdToken,
+      checkFirestoreAdmin: options?.checkFirestoreAdmin,
+    });
+    if (!verification.authorized || !verification.user) {
+      res.status(403).json({
+        error:
+          'Administrator privileges required. Access is restricted to verified Firebase custom claims, Firestore admin records, or the designated ADMIN_EMAIL.',
+      });
+      return;
+    }
+    req.user = verification.user;
+    next();
+  };
 
   const authLimiter = createRateLimiter(25, 15 * 60 * 1000, 'auth');
   const submitLimiter = createRateLimiter(30, 10 * 60 * 1000, 'submit');
@@ -366,70 +398,6 @@ export function createApiRouter(options?: {
     });
   });
 
-  // Admin configuration status
-  router.get('/auth/admin-status', (_req: Request, res: Response) => {
-    const adminRow = db
-      .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin' AND firebase_uid IS NOT NULL")
-      .get() as { count: number };
-    const envPasscodeConfigured = Boolean(
-      process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0
-    );
-    res.json({
-      hasAdmin: adminRow.count > 0,
-      envPasscodeConfigured,
-      adminAuthMode: 'firebase-google',
-    });
-  });
-
-  // One-time authenticated first-run admin claim (or ADMIN_PASSCODE verification)
-  const claimAdminSchema = z.object({
-    passcode: z.string().optional(),
-  });
-
-  router.post('/auth/claim-admin', authLimiter, requireAuth, (req: AuthedRequest, res: Response) => {
-    const parsed = claimAdminSchema.safeParse(req.body ?? {});
-    const passcode = parsed.success ? parsed.data.passcode ?? '' : '';
-    const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const adminRow = db
-      .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin' AND firebase_uid IS NOT NULL")
-      .get() as { count: number };
-
-    if (envPasscode) {
-      const a = Buffer.from(passcode);
-      const b = Buffer.from(envPasscode);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        res.status(403).json({ error: 'Invalid administrator setup passcode.' });
-        return;
-      }
-    } else if (adminRow.count > 0) {
-      res.status(403).json({
-        error: 'An administrator account has already been configured.',
-      });
-      return;
-    }
-
-    const now = new Date().toISOString();
-    db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?").run(
-      now,
-      req.user!.id
-    );
-
-    recordAuditLog({
-      actorUserId: req.user!.id,
-      actorEmail: req.user!.email,
-      action: 'ADMIN_BOOTSTRAP_CLAIMED',
-      targetType: 'user',
-      targetId: req.user!.id,
-    });
-
-    res.json({
-      user: {
-        ...req.user!,
-        role: 'admin',
-      },
-    });
-  });
-
   // Sync Firebase authenticated user and optionally record RA 10173 privacy consent
   const firebaseSyncSchema = z.object({
     consentAccepted: z.boolean().optional(),
@@ -465,6 +433,32 @@ export function createApiRouter(options?: {
   router.get('/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
     res.json({ user: req.user });
   });
+
+  // Secure authenticated admin verification endpoint (replaces legacy claim-admin)
+  const handleVerifyAdminSession = async (req: AuthedRequest, res: Response): Promise<void> => {
+    const verification = await verifyServerAdminSession({
+      user: req.user!,
+      identity: req.firebaseIdentity,
+      rawIdToken: req.rawIdToken,
+      checkFirestoreAdmin: options?.checkFirestoreAdmin,
+    });
+    if (!verification.authorized || !verification.user) {
+      res.status(403).json({
+        authorized: false,
+        error:
+          'Administrator privileges required. Sign in with an account holding a verified Firebase admin claim, a Firestore /admins record, or the configured ADMIN_EMAIL.',
+      });
+      return;
+    }
+    res.json({
+      authorized: true,
+      verificationMethod: verification.verificationMethod,
+      user: verification.user,
+    });
+  };
+
+  router.get('/admin/verify-session', authLimiter, requireAuth, handleVerifyAdminSession);
+  router.post('/admin/verify-session', authLimiter, requireAuth, handleVerifyAdminSession);
 
   // Account: saved assessment history
   router.get('/account/assessments', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -586,7 +580,7 @@ export function createApiRouter(options?: {
   });
 
   // ======================== ADMIN ROUTES (RBAC) ========================
-  router.get('/admin/overview', requireAdmin, (_req: AuthedRequest, res: Response) => {
+  router.get('/admin/overview', requireVerifiedAdmin, (_req: AuthedRequest, res: Response) => {
     const totalAssessments = (
       db.prepare('SELECT COUNT(*) as count FROM assessments').get() as { count: number }
     ).count;
@@ -689,7 +683,7 @@ export function createApiRouter(options?: {
     isAnchor: z.boolean().default(false),
   });
 
-  router.post('/admin/questions', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.post('/admin/questions', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const parsed = questionSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid question payload.' });
@@ -733,7 +727,7 @@ export function createApiRouter(options?: {
     orderIndex: z.number().int().min(1).max(500).optional(),
   });
 
-  router.patch('/admin/questions/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/questions/:id', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const qId = String(req.params.id || '');
     const existing = db.prepare('SELECT * FROM questions WHERE id = ?').get(qId) as
       | Record<string, unknown>
@@ -780,7 +774,7 @@ export function createApiRouter(options?: {
   });
 
   // Admin: delete question
-  router.delete('/admin/questions/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.delete('/admin/questions/:id', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const qId = String(req.params.id || '');
     const result = db.prepare('DELETE FROM questions WHERE id = ?').run(qId);
     if (result.changes === 0) {
@@ -810,7 +804,7 @@ export function createApiRouter(options?: {
     poleBDescription: z.string().trim().min(10).max(400).optional(),
   });
 
-  router.patch('/admin/dimensions/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/dimensions/:id', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const dimId = String(req.params.id || '');
     const existing = db.prepare('SELECT * FROM dimensions WHERE id = ?').get(dimId) as
       | Record<string, unknown>
@@ -863,7 +857,7 @@ export function createApiRouter(options?: {
     likertPoints: z.union([z.literal(5), z.literal(7)]),
   });
 
-  router.patch('/admin/scoring-config', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/scoring-config', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const parsed = scoringPatchSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid scoring configuration.' });
@@ -907,7 +901,7 @@ export function createApiRouter(options?: {
     overview: z.string().trim().min(10).max(1200).optional(),
   });
 
-  router.put('/admin/profiles/:code', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.put('/admin/profiles/:code', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const code = String(req.params.code || '').toUpperCase();
     if (!ALL_CODES_64.includes(code)) {
       res.status(400).json({ error: 'Invalid 6-letter personality code.' });
@@ -950,7 +944,7 @@ export function createApiRouter(options?: {
 
   // Admin: user role management
   const rolePatchSchema = z.object({ role: z.enum(['user', 'admin']) });
-  router.patch('/admin/users/:id/role', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/users/:id/role', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const targetId = String(req.params.id || '');
     const parsed = rolePatchSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -984,7 +978,7 @@ export function createApiRouter(options?: {
 
   // Admin: update feedback status
   const feedbackPatchSchema = z.object({ status: z.enum(['open', 'reviewed', 'resolved']) });
-  router.patch('/admin/feedback/:id', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/feedback/:id', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const fbId = String(req.params.id || '');
     const parsed = feedbackPatchSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1017,7 +1011,7 @@ export function createApiRouter(options?: {
     allowGuestAssessments: z.enum(['true', 'false']),
   });
 
-  router.patch('/admin/settings', requireAdmin, (req: AuthedRequest, res: Response) => {
+  router.patch('/admin/settings', requireVerifiedAdmin, (req: AuthedRequest, res: Response) => {
     const parsed = settingsSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid website settings payload.' });

@@ -1,4 +1,116 @@
 {
-  "entities": {},
-  "firestore": {}
+  "entities": {
+    "Assessment": {
+      "title": "Assessment",
+      "description": "A Neuro85 64-type personality assessment record owned by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique assessment identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the assessment owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "versionId": {
+          "type": "string",
+          "description": "Assessment framework version identifier.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "resultCode": {
+          "type": "string",
+          "description": "Six-letter Neuro85 personality type code.",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z]{6}$"
+        },
+        "clusterId": {
+          "type": "string",
+          "description": "Primary cluster identifier.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "clarityIndex": {
+          "type": "number",
+          "description": "Numeric clarity index score from 0 to 100."
+        },
+        "isShared": {
+          "type": "boolean",
+          "description": "Whether the assessment is explicitly shared."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the assessment was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the assessment was last updated."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "versionId",
+        "resultCode",
+        "clusterId",
+        "clarityIndex",
+        "isShared",
+        "createdAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Server-managed administrator role assignment keyed by Firebase UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified administrator email address.",
+          "maxLength": 254
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when administrative privileges were granted."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "grantedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/assessments/{assessmentId}": {
+      "schema": {
+        "$ref": "#/entities/Assessment"
+      },
+      "description": "User-owned assessment documents readable only by the verified owner or the verified ADMIN_EMAIL administrator."
+    },
+    "/admins/{adminId}": {
+      "schema": {
+        "$ref": "#/entities/AdminRecord"
+      },
+      "description": "Read-only administrator authorization documents readable only by the matching verified user or the verified ADMIN_EMAIL administrator."
+    }
+  }
 }

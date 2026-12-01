@@ -39,11 +39,8 @@ type AdminTab = 'overview' | 'questions' | 'scoring' | 'profiles' | 'users' | 'a
 export const AdminPage: React.FC = () => {
   const { user, authToken, authLoading, setSession, signInWithGoogle, refreshFramework, navigate } = useApp();
 
-  const [adminStatus, setAdminStatus] = useState<{
-    hasAdmin: boolean;
-    envPasscodeConfigured: boolean;
-  } | null>(null);
-  const [claimPasscode, setClaimPasscode] = useState('');
+  const [verifyingAdmin, setVerifyingAdmin] = useState(false);
+  const [adminVerified, setAdminVerified] = useState(false);
   const [signInBusy, setSignInBusy] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
 
@@ -79,8 +76,44 @@ export const AdminPage: React.FC = () => {
   const [announcement, setAnnouncement] = useState('');
   const [allowGuests, setAllowGuests] = useState<'true' | 'false'>('true');
 
+  const verifyAdminWithServer = useCallback(async () => {
+    if (!authToken) {
+      setAdminVerified(false);
+      return;
+    }
+    setVerifyingAdmin(true);
+    setSignInError(null);
+    try {
+      const res = await apiRequest<{
+        authorized: boolean;
+        verificationMethod?: string;
+        user: UserProfile;
+      }>('/api/admin/verify-session', {
+        method: 'POST',
+        token: authToken,
+      });
+      setAdminVerified(Boolean(res.authorized));
+      if (res.user) {
+        setSession(authToken, res.user);
+      }
+    } catch (err) {
+      setAdminVerified(false);
+      setSignInError(
+        err instanceof Error
+          ? err.message
+          : 'Server administrator verification failed.'
+      );
+    } finally {
+      setVerifyingAdmin(false);
+    }
+  }, [authToken, setSession]);
+
+  useEffect(() => {
+    void verifyAdminWithServer();
+  }, [verifyAdminWithServer]);
+
   const loadOverview = useCallback(async () => {
-    if (!authToken || user?.role !== 'admin') return;
+    if (!authToken || !adminVerified) return;
     setLoading(true);
     setErrMsg(null);
     try {
@@ -102,7 +135,7 @@ export const AdminPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [authToken, user]);
+  }, [authToken, adminVerified]);
 
   useEffect(() => {
     void loadOverview();
@@ -116,12 +149,6 @@ export const AdminPage: React.FC = () => {
     setProfOverview(base.sections.overview);
   }, [selectedCode, data]);
 
-  useEffect(() => {
-    void apiRequest<{ hasAdmin: boolean; envPasscodeConfigured: boolean }>('/api/auth/admin-status')
-      .then(setAdminStatus)
-      .catch(() => setAdminStatus({ hasAdmin: true, envPasscodeConfigured: false }));
-  }, []);
-
   const handleGoogleAdminSignIn = async () => {
     setSignInBusy(true);
     setSignInError(null);
@@ -134,30 +161,7 @@ export const AdminPage: React.FC = () => {
     }
   };
 
-  const handleClaimAdmin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!authToken) return;
-    setSignInBusy(true);
-    setSignInError(null);
-    try {
-      const res = await apiRequest<{ user: UserProfile }>('/api/auth/claim-admin', {
-        method: 'POST',
-        token: authToken,
-        body: { passcode: claimPasscode || undefined },
-      });
-      setSession(authToken, res.user);
-      setAdminStatus({
-        hasAdmin: true,
-        envPasscodeConfigured: Boolean(adminStatus?.envPasscodeConfigured),
-      });
-    } catch (err) {
-      setSignInError(err instanceof Error ? err.message : 'Unable to claim administrator access.');
-    } finally {
-      setSignInBusy(false);
-    }
-  };
-
-  if (authLoading) {
+  if (authLoading || (authToken && verifyingAdmin && !adminVerified)) {
     return (
       <div className="max-w-lg mx-auto px-4 sm:px-6 py-16">
         <div className="h-56 bg-white border border-slate-200 rounded-xl animate-pulse" />
@@ -165,10 +169,7 @@ export const AdminPage: React.FC = () => {
     );
   }
 
-  if (!user || user.role !== 'admin') {
-    const canClaimAdmin = Boolean(
-      user && adminStatus && (!adminStatus.hasAdmin || adminStatus.envPasscodeConfigured)
-    );
+  if (!user || !adminVerified) {
     return (
       <div className="max-w-lg mx-auto px-4 sm:px-6 py-14 space-y-6">
         <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
@@ -176,14 +177,12 @@ export const AdminPage: React.FC = () => {
             <Lock className="w-5 h-5" />
           </div>
           <h1 className="font-display text-2xl font-bold text-slate-900">
-            {canClaimAdmin ? 'Initialize Administrator Access' : 'Administrator Access Required'}
+            Administrator Access Required
           </h1>
           <p className="text-sm text-slate-600 leading-relaxed">
             {!user
-              ? 'Sign in with your Google account to access or initialize the Neuro85 administration console.'
-              : canClaimAdmin
-              ? `Signed in as ${user.email}. No administrator has been configured yet—claim the initial administrator role below.`
-              : `Signed in as ${user.email}, which does not hold administrator privileges.`}
+              ? 'Sign in with a verified Google administrator account to access the Neuro85 administration console.'
+              : `Signed in as ${user.email}. Administrative access is validated server-side via Firebase custom claims, Firestore admin records, or the designated ADMIN_EMAIL environment variable.`}
           </p>
 
           {signInError && (
@@ -221,32 +220,16 @@ export const AdminPage: React.FC = () => {
                 {signInBusy ? 'Signing in...' : 'Sign in with Google'}
               </button>
             </div>
-          ) : canClaimAdmin ? (
-            <form onSubmit={handleClaimAdmin} className="space-y-3 text-left pt-1">
-              {adminStatus?.envPasscodeConfigured && (
-                <div className="space-y-1">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    Server Setup Passcode (ADMIN_PASSCODE)
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    value={claimPasscode}
-                    onChange={(e) => setClaimPasscode(e.target.value)}
-                    className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-                  />
-                </div>
-              )}
-              <button
-                type="submit"
-                disabled={signInBusy}
-                className="w-full py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
-              >
-                {signInBusy ? 'Claiming Role...' : 'Claim Administrator Role'}
-              </button>
-            </form>
           ) : (
-            <div className="pt-1">
+            <div className="flex flex-wrap justify-center gap-3 pt-1">
+              <button
+                type="button"
+                disabled={verifyingAdmin}
+                onClick={() => void verifyAdminWithServer()}
+                className="px-4 py-2.5 text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                {verifyingAdmin ? 'Verifying...' : 'Re-verify Access'}
+              </button>
               <button
                 type="button"
                 onClick={() => navigate('/account')}

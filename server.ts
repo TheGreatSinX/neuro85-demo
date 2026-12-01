@@ -11,7 +11,7 @@ async function startServer(): Promise<void> {
   initDatabase();
 
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', 2);
   app.use(securityHeaders);
   app.use(express.json({ limit: '256kb' }));
 

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import type { NextFunction, Request, Response } from 'express';
 import { db } from './db.ts';
 import type { FirebaseTokenVerifier, VerifiedFirebaseIdentity } from './firebaseAdmin.ts';
@@ -14,6 +15,8 @@ export interface AuthenticatedUser {
 
 export interface AuthedRequest extends Request {
   user?: AuthenticatedUser;
+  firebaseIdentity?: VerifiedFirebaseIdentity;
+  rawIdToken?: string;
 }
 
 export function hashToken(rawToken: string): string {
@@ -32,6 +35,28 @@ export function securityHeaders(_req: Request, res: Response, next: NextFunction
   next();
 }
 
+export function apiNoStoreHeaders(_req: Request, res: Response, next: NextFunction): void {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('CDN-Cache-Control', 'no-store');
+  res.setHeader('Cloudflare-CDN-Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Authorization, X-Assessment-Secret');
+  next();
+}
+
+export function getClientIp(req: Request): string {
+  const cfRay = req.headers['cf-ray'];
+  const cfConnectingIp = req.headers['cf-connecting-ip'];
+  if (typeof cfRay === 'string' && cfRay.length > 0 && typeof cfConnectingIp === 'string') {
+    const candidate = cfConnectingIp.split(',')[0].trim();
+    if (net.isIP(candidate) !== 0) {
+      return candidate;
+    }
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
 interface RateBucket {
   count: number;
   resetAt: number;
@@ -41,7 +66,7 @@ const rateBuckets = new Map<string, RateBucket>();
 
 export function createRateLimiter(maxRequests: number, windowMs: number, prefix: string) {
   return (req: Request, res: Response, next: NextFunction): void => {
-    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const clientIp = getClientIp(req);
     const key = `${prefix}:${clientIp}`;
     const now = Date.now();
     const existing = rateBuckets.get(key);
@@ -66,7 +91,7 @@ export function createRateLimiter(maxRequests: number, windowMs: number, prefix:
   };
 }
 
-function isBootstrappedAdminEmail(email: string, emailVerified: boolean): boolean {
+export function isDesignatedAdminEmail(email: string, emailVerified: boolean): boolean {
   if (!emailVerified) return false;
   const configured = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
   if (!configured) return false;
@@ -75,12 +100,11 @@ function isBootstrappedAdminEmail(email: string, emailVerified: boolean): boolea
 
 function resolveOrProvisionUser(identity: VerifiedFirebaseIdentity): AuthenticatedUser {
   const normalizedEmail = identity.email.trim().toLowerCase();
-  const shouldBeBootstrappedAdmin = isBootstrappedAdminEmail(
-    normalizedEmail,
-    identity.emailVerified
-  );
+  const shouldBeAdminFromToken =
+    Boolean(identity.emailVerified && identity.isAdminClaim) ||
+    isDesignatedAdminEmail(normalizedEmail, identity.emailVerified);
 
-  let row = db
+  const row = db
     .prepare(
       `SELECT id, email, name, role, consent_accepted_at, created_at, firebase_uid
        FROM users WHERE firebase_uid = ? OR email = ? LIMIT 1`
@@ -104,7 +128,7 @@ function resolveOrProvisionUser(identity: VerifiedFirebaseIdentity): Authenticat
       (identity.name && identity.name.trim().slice(0, 80)) ||
       normalizedEmail.split('@')[0] ||
       'Member';
-    const role: 'user' | 'admin' = shouldBeBootstrappedAdmin ? 'admin' : 'user';
+    const role: 'user' | 'admin' = shouldBeAdminFromToken ? 'admin' : 'user';
     const id = identity.uid;
 
     db.prepare(
@@ -117,7 +141,7 @@ function resolveOrProvisionUser(identity: VerifiedFirebaseIdentity): Authenticat
       recordAuditLog({
         actorUserId: id,
         actorEmail: normalizedEmail,
-        action: 'ADMIN_BOOTSTRAP_PROVISIONED',
+        action: 'ADMIN_PROVISIONED',
         targetType: 'user',
         targetId: id,
       });
@@ -134,13 +158,13 @@ function resolveOrProvisionUser(identity: VerifiedFirebaseIdentity): Authenticat
   }
 
   let nextRole: 'user' | 'admin' = row.role === 'admin' ? 'admin' : 'user';
-  if (shouldBeBootstrappedAdmin && nextRole !== 'admin') {
+  if (shouldBeAdminFromToken && nextRole !== 'admin') {
     nextRole = 'admin';
     db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?").run(now, row.id);
     recordAuditLog({
       actorUserId: row.id,
       actorEmail: normalizedEmail,
-      action: 'ADMIN_BOOTSTRAP_PROMOTED',
+      action: 'ADMIN_PROMOTED',
       targetType: 'user',
       targetId: row.id,
     });
@@ -181,6 +205,8 @@ export function createAttachOptionalUser(verifyTokenFn: FirebaseTokenVerifier) {
     try {
       const identity = await verifyTokenFn(rawToken);
       if (identity) {
+        req.firebaseIdentity = identity;
+        req.rawIdToken = rawToken;
         req.user = resolveOrProvisionUser(identity);
       }
     } catch {
