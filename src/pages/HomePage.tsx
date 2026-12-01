@@ -80,7 +80,7 @@ const FAQS = [
   },
   {
     q: 'How is my personal data protected?',
-    a: 'We collect only the minimum information required to calculate or save your report, hash credentials securely on the server, and support instant JSON data export and permanent account deletion in alignment with the Philippine Data Privacy Act of 2012 (RA 10173).',
+    a: 'We collect only the minimum information required to calculate or save your report, authenticate accounts via Firebase Google Sign-In without storing passwords, and support instant JSON data export and permanent account deletion in alignment with the Philippine Data Privacy Act of 2012 (RA 10173).',
   },
 ];
 

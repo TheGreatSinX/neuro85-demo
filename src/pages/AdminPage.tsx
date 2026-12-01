@@ -37,20 +37,15 @@ import { ALL_CODES_64, getProfileByCode } from '../shared/profiles64.ts';
 type AdminTab = 'overview' | 'questions' | 'scoring' | 'profiles' | 'users' | 'audit';
 
 export const AdminPage: React.FC = () => {
-  const { user, authToken, setSession, refreshFramework, navigate } = useApp();
+  const { user, authToken, authLoading, setSession, signInWithGoogle, refreshFramework, navigate } = useApp();
 
   const [adminStatus, setAdminStatus] = useState<{
     hasAdmin: boolean;
     envPasscodeConfigured: boolean;
   } | null>(null);
-
-  // Claim admin state
-  const [claimName, setClaimName] = useState('');
-  const [claimEmail, setClaimEmail] = useState('');
-  const [claimPassword, setClaimPassword] = useState('');
   const [claimPasscode, setClaimPasscode] = useState('');
-  const [claimError, setClaimError] = useState<string | null>(null);
-  const [claimBusy, setClaimBusy] = useState(false);
+  const [signInBusy, setSignInBusy] = useState(false);
+  const [signInError, setSignInError] = useState<string | null>(null);
 
   // Dashboard state
   const [tab, setTab] = useState<AdminTab>('overview');
@@ -83,12 +78,6 @@ export const AdminPage: React.FC = () => {
   const [privacyNotice, setPrivacyNotice] = useState('');
   const [announcement, setAnnouncement] = useState('');
   const [allowGuests, setAllowGuests] = useState<'true' | 'false'>('true');
-
-  useEffect(() => {
-    void apiRequest<{ hasAdmin: boolean; envPasscodeConfigured: boolean }>('/api/auth/admin-status')
-      .then(setAdminStatus)
-      .catch(() => setAdminStatus({ hasAdmin: true, envPasscodeConfigured: false }));
-  }, []);
 
   const loadOverview = useCallback(async () => {
     if (!authToken || user?.role !== 'admin') return;
@@ -127,92 +116,113 @@ export const AdminPage: React.FC = () => {
     setProfOverview(base.sections.overview);
   }, [selectedCode, data]);
 
-  const handleClaimAdmin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setClaimBusy(true);
-    setClaimError(null);
+  useEffect(() => {
+    void apiRequest<{ hasAdmin: boolean; envPasscodeConfigured: boolean }>('/api/auth/admin-status')
+      .then(setAdminStatus)
+      .catch(() => setAdminStatus({ hasAdmin: true, envPasscodeConfigured: false }));
+  }, []);
+
+  const handleGoogleAdminSignIn = async () => {
+    setSignInBusy(true);
+    setSignInError(null);
     try {
-      const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/claim-admin', {
-        method: 'POST',
-        body: {
-          name: claimName,
-          email: claimEmail,
-          password: claimPassword,
-          passcode: claimPasscode || undefined,
-        },
-      });
-      setSession(res.token, res.user);
-      setAdminStatus({ hasAdmin: true, envPasscodeConfigured: Boolean(adminStatus?.envPasscodeConfigured) });
+      await signInWithGoogle(true);
     } catch (err) {
-      setClaimError(err instanceof Error ? err.message : 'Admin setup failed.');
+      setSignInError(err instanceof Error ? err.message : 'Google sign-in failed.');
     } finally {
-      setClaimBusy(false);
+      setSignInBusy(false);
     }
   };
 
+  const handleClaimAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!authToken) return;
+    setSignInBusy(true);
+    setSignInError(null);
+    try {
+      const res = await apiRequest<{ user: UserProfile }>('/api/auth/claim-admin', {
+        method: 'POST',
+        token: authToken,
+        body: { passcode: claimPasscode || undefined },
+      });
+      setSession(authToken, res.user);
+      setAdminStatus({
+        hasAdmin: true,
+        envPasscodeConfigured: Boolean(adminStatus?.envPasscodeConfigured),
+      });
+    } catch (err) {
+      setSignInError(err instanceof Error ? err.message : 'Unable to claim administrator access.');
+    } finally {
+      setSignInBusy(false);
+    }
+  };
+
+  if (authLoading) {
+    return (
+      <div className="max-w-lg mx-auto px-4 sm:px-6 py-16">
+        <div className="h-56 bg-white border border-slate-200 rounded-xl animate-pulse" />
+      </div>
+    );
+  }
+
   if (!user || user.role !== 'admin') {
-    const showFirstRunClaim = adminStatus && (!adminStatus.hasAdmin || adminStatus.envPasscodeConfigured);
+    const canClaimAdmin = Boolean(
+      user && adminStatus && (!adminStatus.hasAdmin || adminStatus.envPasscodeConfigured)
+    );
     return (
       <div className="max-w-lg mx-auto px-4 sm:px-6 py-14 space-y-6">
-        {showFirstRunClaim && !adminStatus?.hasAdmin ? (
-          <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-5">
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium text-blue-700">First-Run Setup</div>
-              <h1 className="font-display text-2xl font-bold text-slate-900">
-                Claim Administrator Account
-              </h1>
-              <p className="text-sm text-slate-600">
-                No administrator has been configured yet. Create the initial administrator credential below to unlock question bank, scoring, and profile management. This route locks automatically once claimed.
-              </p>
+        <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
+          <div className="w-12 h-12 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center mx-auto text-slate-700">
+            <Lock className="w-5 h-5" />
+          </div>
+          <h1 className="font-display text-2xl font-bold text-slate-900">
+            {canClaimAdmin ? 'Initialize Administrator Access' : 'Administrator Access Required'}
+          </h1>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            {!user
+              ? 'Sign in with your Google account to access or initialize the Neuro85 administration console.'
+              : canClaimAdmin
+              ? `Signed in as ${user.email}. No administrator has been configured yet—claim the initial administrator role below.`
+              : `Signed in as ${user.email}, which does not hold administrator privileges.`}
+          </p>
+
+          {signInError && (
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 text-left">
+              {signInError}
             </div>
+          )}
 
-            {isStaticPreviewMode() && (
-              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-relaxed">
-                Static Preview Mode: This hosted preview does not run the Node.js backend, so admin setup and changes operate in an in-memory browser session rather than persistent database storage.
-              </div>
-            )}
-
-            {claimError && (
-              <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
-                {claimError}
-              </div>
-            )}
-
-            <form onSubmit={handleClaimAdmin} className="space-y-4">
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-slate-700">Admin Name</label>
-                <input
-                  type="text"
-                  required
-                  minLength={2}
-                  value={claimName}
-                  onChange={(e) => setClaimName(e.target.value)}
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-slate-700">Admin Email</label>
-                <input
-                  type="email"
-                  required
-                  value={claimEmail}
-                  onChange={(e) => setClaimEmail(e.target.value)}
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-semibold text-slate-700">
-                  Password (8+ characters)
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={claimPassword}
-                  onChange={(e) => setClaimPassword(e.target.value)}
-                  className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
+          {!user ? (
+            <div className="flex flex-wrap justify-center gap-3 pt-1">
+              <button
+                type="button"
+                disabled={signInBusy}
+                onClick={() => void handleGoogleAdminSignIn()}
+                className="inline-flex items-center justify-center gap-2.5 px-5 py-2.5 text-sm font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
+              >
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#4285F4"
+                    d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                  />
+                  <path
+                    fill="#EA4335"
+                    d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                  />
+                </svg>
+                {signInBusy ? 'Signing in...' : 'Sign in with Google'}
+              </button>
+            </div>
+          ) : canClaimAdmin ? (
+            <form onSubmit={handleClaimAdmin} className="space-y-3 text-left pt-1">
               {adminStatus?.envPasscodeConfigured && (
                 <div className="space-y-1">
                   <label className="block text-xs font-semibold text-slate-700">
@@ -229,35 +239,24 @@ export const AdminPage: React.FC = () => {
               )}
               <button
                 type="submit"
-                disabled={claimBusy}
+                disabled={signInBusy}
                 className="w-full py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
               >
-                {claimBusy ? 'Initializing...' : 'Create Administrator Account'}
+                {signInBusy ? 'Claiming Role...' : 'Claim Administrator Role'}
               </button>
             </form>
-          </div>
-        ) : (
-          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
-            <div className="w-12 h-12 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center mx-auto text-slate-700">
-              <Lock className="w-5 h-5" />
+          ) : (
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => navigate('/account')}
+                className="px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
+              >
+                Return to Account Workspace
+              </button>
             </div>
-            <h1 className="font-display text-2xl font-bold text-slate-900">
-              Administrator Access Required
-            </h1>
-            <p className="text-sm text-slate-600">
-              {user
-                ? 'Your current account does not hold administrator privileges.'
-                : 'Sign in with an administrator account to manage questions, scoring rules, and platform settings.'}
-            </p>
-            <button
-              type="button"
-              onClick={() => navigate('/account')}
-              className="px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg cursor-pointer"
-            >
-              Go to Account Sign-In
-            </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     );
   }

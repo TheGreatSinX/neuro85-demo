@@ -138,6 +138,12 @@ export function initDatabase(): void {
     );
   `);
 
+  const userColumns = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userColumns.some((col) => col.name === 'firebase_uid')) {
+    db.exec('ALTER TABLE users ADD COLUMN firebase_uid TEXT;');
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_firebase_uid ON users(firebase_uid);');
+
   seedDefaults();
 }
 

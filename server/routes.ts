@@ -3,17 +3,19 @@ import express, { type Request, type Response } from 'express';
 import { z } from 'zod';
 import { db } from './db.ts';
 import {
-  attachOptionalUser,
+  createAttachOptionalUser,
   createRateLimiter,
   generateOpaqueToken,
-  hashPassword,
   hashToken,
   recordAuditLog,
   requireAdmin,
   requireAuth,
-  verifyPassword,
   type AuthedRequest,
 } from './security.ts';
+import {
+  verifyFirebaseIdToken,
+  type FirebaseTokenVerifier,
+} from './firebaseAdmin.ts';
 import type {
   AssessmentQuestion,
   DimensionDefinition,
@@ -102,20 +104,11 @@ function loadSiteSettingsMap(): Record<string, string> {
   return out;
 }
 
-function createSessionForUser(userId: string): string {
-  const rawToken = generateOpaqueToken(32);
-  const tokenHash = hashToken(rawToken);
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
-  db.prepare(
-    'INSERT INTO sessions (id, token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(crypto.randomUUID(), tokenHash, userId, expiresAt, now.toISOString());
-  return rawToken;
-}
-
-export function createApiRouter(): express.Router {
+export function createApiRouter(options?: {
+  verifyIdToken?: FirebaseTokenVerifier;
+}): express.Router {
   const router = express.Router();
-  router.use(attachOptionalUser);
+  router.use(createAttachOptionalUser(options?.verifyIdToken ?? verifyFirebaseIdToken));
 
   const authLimiter = createRateLimiter(25, 15 * 60 * 1000, 'auth');
   const submitLimiter = createRateLimiter(30, 10 * 60 * 1000, 'submit');
@@ -373,282 +366,104 @@ export function createApiRouter(): express.Router {
     });
   });
 
-  // Admin bootstrap status (follows first-run admin setup pattern)
+  // Admin configuration status
   router.get('/auth/admin-status', (_req: Request, res: Response) => {
     const adminRow = db
-      .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'")
+      .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin' AND firebase_uid IS NOT NULL")
       .get() as { count: number };
-    const envPasscodeSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+    const envPasscodeConfigured = Boolean(
+      process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0
+    );
     res.json({
       hasAdmin: adminRow.count > 0,
-      envPasscodeConfigured: envPasscodeSet,
+      envPasscodeConfigured,
+      adminAuthMode: 'firebase-google',
     });
   });
 
-  // One-time first-run admin claim OR ADMIN_PASSCODE verification
+  // One-time authenticated first-run admin claim (or ADMIN_PASSCODE verification)
   const claimAdminSchema = z.object({
-    name: z.string().trim().min(2).max(80),
-    email: z.string().trim().email().max(120),
-    password: z.string().min(8).max(128),
     passcode: z.string().optional(),
   });
 
-  router.post('/auth/claim-admin', authLimiter, (req: Request, res: Response) => {
-    const parsed = claimAdminSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Provide a valid name, email, and password (8+ characters).' });
-      return;
-    }
-
-    const email = parsed.data.email.toLowerCase();
+  router.post('/auth/claim-admin', authLimiter, requireAuth, (req: AuthedRequest, res: Response) => {
+    const parsed = claimAdminSchema.safeParse(req.body ?? {});
+    const passcode = parsed.success ? parsed.data.passcode ?? '' : '';
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const adminCountRow = db
-      .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'")
+    const adminRow = db
+      .prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin' AND firebase_uid IS NOT NULL")
       .get() as { count: number };
 
     if (envPasscode) {
-      const provided = parsed.data.passcode ?? '';
-      const a = Buffer.from(provided);
+      const a = Buffer.from(passcode);
       const b = Buffer.from(envPasscode);
       if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
         res.status(403).json({ error: 'Invalid administrator setup passcode.' });
         return;
       }
-    } else if (adminCountRow.count > 0) {
+    } else if (adminRow.count > 0) {
       res.status(403).json({
-        error: 'An administrator account has already been claimed. Sign in with your admin credentials.',
+        error: 'An administrator account has already been configured.',
       });
       return;
     }
 
-    const existingUser = db.prepare('SELECT id, role FROM users WHERE email = ?').get(email) as
-      | { id: string; role: string }
-      | undefined;
-
     const now = new Date().toISOString();
-    const passwordHash = hashPassword(parsed.data.password);
-    let userId: string;
+    db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?").run(
+      now,
+      req.user!.id
+    );
 
-    if (existingUser) {
-      userId = existingUser.id;
-      db.prepare(
-        "UPDATE users SET name = ?, password_hash = ?, role = 'admin', updated_at = ? WHERE id = ?"
-      ).run(parsed.data.name, passwordHash, now, userId);
-    } else {
-      userId = crypto.randomUUID();
-      db.prepare(
-        `INSERT INTO users (id, email, name, password_hash, role, consent_accepted_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'admin', ?, ?, ?)`
-      ).run(userId, email, parsed.data.name, passwordHash, now, now, now);
-    }
-
-    const token = createSessionForUser(userId);
     recordAuditLog({
-      actorUserId: userId,
-      actorEmail: email,
+      actorUserId: req.user!.id,
+      actorEmail: req.user!.email,
       action: 'ADMIN_BOOTSTRAP_CLAIMED',
       targetType: 'user',
-      targetId: userId,
+      targetId: req.user!.id,
     });
 
-    res.status(201).json({
-      token,
-      user: {
-        id: userId,
-        email,
-        name: parsed.data.name,
-        role: 'admin',
-        consentAcceptedAt: now,
-        createdAt: now,
-      },
-    });
-  });
-
-  // Register standard user account
-  const registerSchema = z.object({
-    name: z.string().trim().min(2).max(80),
-    email: z.string().trim().email().max(120),
-    password: z.string().min(8).max(128),
-    consentAccepted: z.literal(true),
-  });
-
-  router.post('/auth/register', authLimiter, (req: Request, res: Response) => {
-    const parsed = registerSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: 'Please enter a valid name, email address, password (8+ characters), and accept the privacy notice.',
-      });
-      return;
-    }
-
-    const email = parsed.data.email.toLowerCase();
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-    if (existing) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
-      return;
-    }
-
-    const userId = crypto.randomUUID();
-    const now = new Date().toISOString();
-    const passwordHash = hashPassword(parsed.data.password);
-
-    db.prepare(
-      `INSERT INTO users (id, email, name, password_hash, role, consent_accepted_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'user', ?, ?, ?)`
-    ).run(userId, email, parsed.data.name, passwordHash, now, now, now);
-
-    const token = createSessionForUser(userId);
-
-    res.status(201).json({
-      token,
-      user: {
-        id: userId,
-        email,
-        name: parsed.data.name,
-        role: 'user',
-        consentAcceptedAt: now,
-        createdAt: now,
-      },
-    });
-  });
-
-  // Login
-  const loginSchema = z.object({
-    email: z.string().trim().email().max(120),
-    password: z.string().min(1).max(128),
-  });
-
-  router.post('/auth/login', authLimiter, (req: Request, res: Response) => {
-    const parsed = loginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid email or password.' });
-      return;
-    }
-
-    const email = parsed.data.email.toLowerCase();
-    const userRow = db
-      .prepare('SELECT * FROM users WHERE email = ?')
-      .get(email) as Record<string, unknown> | undefined;
-
-    if (!userRow || !verifyPassword(parsed.data.password, String(userRow.password_hash))) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
-
-    const token = createSessionForUser(String(userRow.id));
     res.json({
-      token,
       user: {
-        id: String(userRow.id),
-        email: String(userRow.email),
-        name: String(userRow.name),
-        role: userRow.role === 'admin' ? 'admin' : 'user',
-        consentAcceptedAt: userRow.consent_accepted_at ? String(userRow.consent_accepted_at) : null,
-        createdAt: String(userRow.created_at),
+        ...req.user!,
+        role: 'admin',
       },
     });
   });
 
-  // Logout
-  router.post('/auth/logout', (req: AuthedRequest, res: Response) => {
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      const tokenHash = hashToken(authHeader.slice(7).trim());
-      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+  // Sync Firebase authenticated user and optionally record RA 10173 privacy consent
+  const firebaseSyncSchema = z.object({
+    consentAccepted: z.boolean().optional(),
+  });
+
+  router.post('/auth/firebase-sync', authLimiter, requireAuth, (req: AuthedRequest, res: Response) => {
+    const parsed = firebaseSyncSchema.safeParse(req.body ?? {});
+    const consentAccepted = parsed.success ? parsed.data.consentAccepted === true : false;
+    let currentUser = req.user!;
+
+    if (consentAccepted && !currentUser.consentAcceptedAt) {
+      const now = new Date().toISOString();
+      db.prepare('UPDATE users SET consent_accepted_at = ?, updated_at = ? WHERE id = ?').run(
+        now,
+        now,
+        currentUser.id
+      );
+      currentUser = {
+        ...currentUser,
+        consentAcceptedAt: now,
+      };
     }
+
+    res.json({ user: currentUser });
+  });
+
+  // Logout (client handles Firebase signOut)
+  router.post('/auth/logout', (_req: AuthedRequest, res: Response) => {
     res.json({ loggedOut: true });
   });
 
   // Current user
   router.get('/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
     res.json({ user: req.user });
-  });
-
-  // Request password recovery
-  const forgotSchema = z.object({ email: z.string().trim().email().max(120) });
-  router.post('/auth/forgot-password', authLimiter, (req: Request, res: Response) => {
-    const parsed = forgotSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Enter a valid email address.' });
-      return;
-    }
-
-    const email = parsed.data.email.toLowerCase();
-    const userRow = db.prepare('SELECT id FROM users WHERE email = ?').get(email) as
-      | { id: string }
-      | undefined;
-
-    let devPreviewResetCode: string | undefined;
-    if (userRow) {
-      const rawCode = generateOpaqueToken(12);
-      const tokenHash = hashToken(rawCode);
-      const now = new Date();
-      const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
-      db.prepare(
-        `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, used_at, created_at)
-         VALUES (?, ?, ?, ?, NULL, ?)`
-      ).run(crypto.randomUUID(), userRow.id, tokenHash, expiresAt, now.toISOString());
-
-      // Only provide local sandbox preview token when no external SMTP provider is configured
-      if (!process.env.SMTP_HOST && process.env.NODE_ENV !== 'production') {
-        devPreviewResetCode = rawCode;
-      }
-    }
-
-    res.json({
-      message:
-        'If an account exists for that email address, recovery instructions have been generated.',
-      ...(devPreviewResetCode
-        ? {
-            devPreviewResetCode,
-            deliveryMode: 'development-preview-no-smtp',
-          }
-        : {}),
-    });
-  });
-
-  // Complete password reset
-  const resetSchema = z.object({
-    email: z.string().trim().email().max(120),
-    resetCode: z.string().trim().min(6).max(128),
-    newPassword: z.string().min(8).max(128),
-  });
-
-  router.post('/auth/reset-password', authLimiter, (req: Request, res: Response) => {
-    const parsed = resetSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Valid email, reset code, and new password (8+ characters) required.' });
-      return;
-    }
-
-    const email = parsed.data.email.toLowerCase();
-    const tokenHash = hashToken(parsed.data.resetCode);
-    const nowIso = new Date().toISOString();
-
-    const row = db
-      .prepare(
-        `SELECT t.id as token_id, u.id as user_id
-         FROM password_reset_tokens t
-         JOIN users u ON u.id = t.user_id
-         WHERE u.email = ? AND t.token_hash = ? AND t.used_at IS NULL AND t.expires_at > ?`
-      )
-      .get(email, tokenHash, nowIso) as { token_id: string; user_id: string } | undefined;
-
-    if (!row) {
-      res.status(400).json({ error: 'Reset code is invalid or expired.' });
-      return;
-    }
-
-    const nextHash = hashPassword(parsed.data.newPassword);
-    db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
-      nextHash,
-      nowIso,
-      row.user_id
-    );
-    db.prepare('UPDATE password_reset_tokens SET used_at = ? WHERE id = ?').run(nowIso, row.token_id);
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.user_id);
-
-    res.json({ passwordReset: true });
   });
 
   // Account: saved assessment history

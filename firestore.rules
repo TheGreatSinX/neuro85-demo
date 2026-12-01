@@ -1,0 +1,9 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Firebase is configured for Authentication only; all Firestore reads and writes are denied to protect data and avoid quota usage.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

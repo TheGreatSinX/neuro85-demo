@@ -17,9 +17,8 @@ interface SimUser {
   id: string;
   email: string;
   name: string;
-  password: string;
   role: 'user' | 'admin';
-  consentAcceptedAt: string;
+  consentAcceptedAt: string | null;
   createdAt: string;
 }
 
@@ -35,7 +34,6 @@ interface SimAssessment {
 
 const simState: {
   users: SimUser[];
-  sessions: Map<string, string>; // token -> userId
   assessments: SimAssessment[];
   dimensions: DimensionDefinition[];
   questions: AssessmentQuestion[];
@@ -61,7 +59,6 @@ const simState: {
   }>;
 } = {
   users: [],
-  sessions: new Map(),
   assessments: [],
   dimensions: [...DEFAULT_DIMENSIONS],
   questions: [...DEFAULT_QUESTIONS],
@@ -82,11 +79,34 @@ function makeId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function getUserByToken(token?: string | null): SimUser | null {
+function decodeFirebaseJwtPayload(token?: string | null): SimUser | null {
   if (!token) return null;
-  const uid = simState.sessions.get(token);
-  if (!uid) return null;
-  return simState.users.find((u) => u.id === uid) || null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = JSON.parse(atob(base64)) as Record<string, unknown>;
+    const uid = String(json.user_id || json.sub || '');
+    const email = String(json.email || '').toLowerCase();
+    if (!uid || !email) return null;
+
+    let existing = simState.users.find((u) => u.id === uid || u.email === email);
+    if (!existing) {
+      const now = new Date().toISOString();
+      existing = {
+        id: uid,
+        email,
+        name: String(json.name || email.split('@')[0] || 'Member'),
+        role: 'user',
+        consentAcceptedAt: null,
+        createdAt: now,
+      };
+      simState.users.push(existing);
+    }
+    return existing;
+  } catch {
+    return null;
+  }
 }
 
 function toPublicUser(u: SimUser) {
@@ -111,7 +131,7 @@ export async function handleStaticFallbackRequest<T>(
 ): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   const body = (options.body || {}) as Record<string, unknown>;
-  const currentUser = getUserByToken(options.token);
+  const currentUser = decodeFirebaseJwtPayload(options.token);
 
   if (path === '/api/framework' && method === 'GET') {
     return {
@@ -127,84 +147,33 @@ export async function handleStaticFallbackRequest<T>(
     return {
       hasAdmin: simState.users.some((u) => u.role === 'admin'),
       envPasscodeConfigured: false,
+      adminAuthMode: 'firebase-google',
     } as T;
   }
 
   if (path === '/api/auth/claim-admin' && method === 'POST') {
+    if (!currentUser) throw new Error('Authentication required.');
     if (simState.users.some((u) => u.role === 'admin')) {
-      throw new Error('An administrator account has already been claimed in this session.');
+      throw new Error('An administrator account has already been configured.');
     }
-    const name = String(body.name || '').trim();
-    const email = String(body.email || '').trim().toLowerCase();
-    const password = String(body.password || '');
-    if (name.length < 2 || !email.includes('@') || password.length < 8) {
-      throw new Error('Provide a valid name, email, and password (8+ characters).');
-    }
-    const now = new Date().toISOString();
-    const newUser: SimUser = {
-      id: makeId('usr'),
-      name,
-      email,
-      password,
-      role: 'admin',
-      consentAcceptedAt: now,
-      createdAt: now,
-    };
-    simState.users.push(newUser);
-    const token = makeId('tok');
-    simState.sessions.set(token, newUser.id);
-    simState.auditLogs.unshift({
-      id: makeId('log'),
-      actorEmail: email,
-      action: 'ADMIN_BOOTSTRAP_CLAIMED',
-      targetType: 'user',
-      targetId: newUser.id,
-      details: { mode: 'static-preview-sandbox' },
-      createdAt: now,
-    });
-    return { token, user: toPublicUser(newUser) } as T;
+    currentUser.role = 'admin';
+    return { user: toPublicUser(currentUser) } as T;
   }
 
-  if (path === '/api/auth/register' && method === 'POST') {
-    const name = String(body.name || '').trim();
-    const email = String(body.email || '').trim().toLowerCase();
-    const password = String(body.password || '');
-    if (name.length < 2 || !email.includes('@') || password.length < 8) {
-      throw new Error('Enter a valid name, email, and password (8+ characters).');
+  if (path === '/api/auth/firebase-sync' && method === 'POST') {
+    if (!currentUser) throw new Error('Authentication required.');
+    if (body.consentAccepted === true && !currentUser.consentAcceptedAt) {
+      currentUser.consentAcceptedAt = new Date().toISOString();
     }
-    if (simState.users.some((u) => u.email === email)) {
-      throw new Error('An account with this email already exists.');
-    }
-    const now = new Date().toISOString();
-    const newUser: SimUser = {
-      id: makeId('usr'),
-      name,
-      email,
-      password,
-      role: 'user',
-      consentAcceptedAt: now,
-      createdAt: now,
-    };
-    simState.users.push(newUser);
-    const token = makeId('tok');
-    simState.sessions.set(token, newUser.id);
-    return { token, user: toPublicUser(newUser) } as T;
+    return { user: toPublicUser(currentUser) } as T;
   }
 
-  if (path === '/api/auth/login' && method === 'POST') {
-    const email = String(body.email || '').trim().toLowerCase();
-    const password = String(body.password || '');
-    const found = simState.users.find((u) => u.email === email && u.password === password);
-    if (!found) {
-      throw new Error('Invalid email or password.');
-    }
-    const token = makeId('tok');
-    simState.sessions.set(token, found.id);
-    return { token, user: toPublicUser(found) } as T;
+  if (path === '/api/auth/me' && method === 'GET') {
+    if (!currentUser) throw new Error('Authentication required.');
+    return { user: toPublicUser(currentUser) } as T;
   }
 
   if (path === '/api/auth/logout' && method === 'POST') {
-    if (options.token) simState.sessions.delete(options.token);
     return { loggedOut: true } as T;
   }
 
@@ -247,6 +216,15 @@ export async function handleStaticFallbackRequest<T>(
     return { isShared: target.isShared, shareToken: target.shareToken } as T;
   }
 
+  if (path.startsWith('/api/assessments/') && path.endsWith('/claim') && method === 'POST') {
+    if (!currentUser) throw new Error('Authentication required.');
+    const id = path.split('/')[3];
+    const target = simState.assessments.find((a) => a.id === id);
+    if (!target) throw new Error('Assessment not found.');
+    target.userId = currentUser.id;
+    return { claimed: true } as T;
+  }
+
   if (path.startsWith('/api/assessments/shared/') && method === 'GET') {
     const token = path.split('/').pop();
     const target = simState.assessments.find((a) => a.shareToken === token && a.isShared);
@@ -283,6 +261,14 @@ export async function handleStaticFallbackRequest<T>(
     } as T;
   }
 
+  if (path === '/api/account/profile' && method === 'PATCH') {
+    if (!currentUser) throw new Error('Authentication required.');
+    const nextName = String(body.name || '').trim();
+    if (nextName.length < 2) throw new Error('Name must be at least 2 characters.');
+    currentUser.name = nextName;
+    return { user: toPublicUser(currentUser) } as T;
+  }
+
   if (path === '/api/account/export' && method === 'GET') {
     if (!currentUser) throw new Error('Authentication required.');
     return {
@@ -296,7 +282,6 @@ export async function handleStaticFallbackRequest<T>(
     if (!currentUser) throw new Error('Authentication required.');
     simState.users = simState.users.filter((u) => u.id !== currentUser.id);
     simState.assessments = simState.assessments.filter((a) => a.userId !== currentUser.id);
-    if (options.token) simState.sessions.delete(options.token);
     return { deleted: true } as T;
   }
 

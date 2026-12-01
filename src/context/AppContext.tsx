@@ -14,13 +14,20 @@ import {
   type StoredAssessmentResponse,
   type UserProfile,
 } from '../lib/api.ts';
+import {
+  signInWithGooglePopup,
+  signOutFirebase,
+  subscribeToIdTokenChanges,
+} from '../lib/firebase.ts';
 
 interface AppContextValue {
   currentPath: string;
   navigate: (path: string) => void;
   user: UserProfile | null;
   authToken: string | null;
+  authLoading: boolean;
   setSession: (token: string | null, user: UserProfile | null) => void;
+  signInWithGoogle: (consentAccepted?: boolean) => Promise<UserProfile>;
   logout: () => Promise<void>;
   dimensions: DimensionDefinition[];
   questions: AssessmentQuestion[];
@@ -84,6 +91,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [currentPath, setCurrentPath] = useState<string>(() => window.location.pathname || '/');
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [dimensions, setDimensions] = useState<DimensionDefinition[]>(DEFAULT_DIMENSIONS);
   const [questions, setQuestions] = useState<AssessmentQuestion[]>(DEFAULT_QUESTIONS);
   const [scoringConfig, setScoringConfig] = useState<ScoringConfig>(DEFAULT_SCORING_CONFIG);
@@ -140,18 +148,72 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     void refreshFramework();
   }, [refreshFramework]);
 
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = subscribeToIdTokenChanges((fbUser) => {
+      void (async () => {
+        if (!fbUser) {
+          if (active) {
+            setAuthToken(null);
+            setUser(null);
+            setAuthLoading(false);
+          }
+          return;
+        }
+        try {
+          const idToken = await fbUser.getIdToken();
+          const synced = await apiRequest<{ user: UserProfile }>('/api/auth/firebase-sync', {
+            method: 'POST',
+            token: idToken,
+            body: {},
+          });
+          if (active) {
+            setAuthToken(idToken);
+            setUser(synced.user);
+          }
+        } catch {
+          if (active) {
+            setAuthToken(null);
+            setUser(null);
+          }
+        } finally {
+          if (active) setAuthLoading(false);
+        }
+      })();
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
   const setSession = useCallback((token: string | null, nextUser: UserProfile | null) => {
     setAuthToken(token);
     setUser(nextUser);
   }, []);
 
+  const signInWithGoogle = useCallback(async (consentAccepted = true): Promise<UserProfile> => {
+    const fbUser = await signInWithGooglePopup();
+    const idToken = await fbUser.getIdToken();
+    const synced = await apiRequest<{ user: UserProfile }>('/api/auth/firebase-sync', {
+      method: 'POST',
+      token: idToken,
+      body: { consentAccepted },
+    });
+    setAuthToken(idToken);
+    setUser(synced.user);
+    return synced.user;
+  }, []);
+
   const logout = useCallback(async () => {
-    if (authToken) {
-      try {
+    try {
+      await signOutFirebase();
+      if (authToken) {
         await apiRequest('/api/auth/logout', { method: 'POST', token: authToken });
-      } catch {
-        // Ignore network errors during logout cleanup
       }
+    } catch {
+      // Ignore network errors during logout cleanup
     }
     setAuthToken(null);
     setUser(null);
@@ -169,7 +231,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         navigate,
         user,
         authToken,
+        authLoading,
         setSession,
+        signInWithGoogle,
         logout,
         dimensions,
         questions,

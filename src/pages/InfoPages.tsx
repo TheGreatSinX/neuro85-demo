@@ -95,7 +95,7 @@ export const PrivacyPage: React.FC = () => {
         </p>
         <h2 className="font-display text-lg font-bold text-slate-900">1. Data Minimization & Purpose</h2>
         <p>
-          We collect only the assessment responses required to compute your 6-dimension scores and, if you choose to register an account, your display name, email address, and securely hashed password credential.
+          We collect only the assessment responses required to compute your 6-dimension scores and, if you choose to sign in via Firebase Google Authentication, your display name, email address, and verified account identifier. Neuro85 does not store passwords.
         </p>
         <h2 className="font-display text-lg font-bold text-slate-900">2. Private-by-Default Results</h2>
         <p>

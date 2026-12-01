@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { db } from './db.ts';
+import type { FirebaseTokenVerifier, VerifiedFirebaseIdentity } from './firebaseAdmin.ts';
 
 export interface AuthenticatedUser {
   id: string;
@@ -13,27 +14,6 @@ export interface AuthenticatedUser {
 
 export interface AuthedRequest extends Request {
   user?: AuthenticatedUser;
-}
-
-export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-export function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  if (!salt || !keyHex) return false;
-  try {
-    const keyBuf = Buffer.from(keyHex, 'hex');
-    const derivedBuf = crypto.scryptSync(password, salt, 64);
-    if (keyBuf.length !== derivedBuf.length) return false;
-    return crypto.timingSafeEqual(keyBuf, derivedBuf);
-  } catch {
-    return false;
-  }
 }
 
 export function hashToken(rawToken: string): string {
@@ -86,28 +66,26 @@ export function createRateLimiter(maxRequests: number, windowMs: number, prefix:
   };
 }
 
-export function attachOptionalUser(req: AuthedRequest, _res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    next();
-    return;
-  }
-  const rawToken = authHeader.slice(7).trim();
-  if (!rawToken) {
-    next();
-    return;
-  }
-  const tokenHash = hashToken(rawToken);
-  const nowIso = new Date().toISOString();
+function isBootstrappedAdminEmail(email: string, emailVerified: boolean): boolean {
+  if (!emailVerified) return false;
+  const configured = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+  if (!configured) return false;
+  return email.toLowerCase() === configured;
+}
 
-  const row = db
+function resolveOrProvisionUser(identity: VerifiedFirebaseIdentity): AuthenticatedUser {
+  const normalizedEmail = identity.email.trim().toLowerCase();
+  const shouldBeBootstrappedAdmin = isBootstrappedAdminEmail(
+    normalizedEmail,
+    identity.emailVerified
+  );
+
+  let row = db
     .prepare(
-      `SELECT u.id, u.email, u.name, u.role, u.consent_accepted_at, u.created_at
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ?`
+      `SELECT id, email, name, role, consent_accepted_at, created_at, firebase_uid
+       FROM users WHERE firebase_uid = ? OR email = ? LIMIT 1`
     )
-    .get(tokenHash, nowIso) as
+    .get(identity.uid, normalizedEmail) as
     | {
         id: string;
         email: string;
@@ -115,20 +93,101 @@ export function attachOptionalUser(req: AuthedRequest, _res: Response, next: Nex
         role: 'user' | 'admin';
         consent_accepted_at: string | null;
         created_at: string;
+        firebase_uid: string | null;
       }
     | undefined;
 
-  if (row) {
-    req.user = {
-      id: row.id,
-      email: row.email,
-      name: row.name,
-      role: row.role,
-      consentAcceptedAt: row.consent_accepted_at,
-      createdAt: row.created_at,
+  const now = new Date().toISOString();
+
+  if (!row) {
+    const displayName =
+      (identity.name && identity.name.trim().slice(0, 80)) ||
+      normalizedEmail.split('@')[0] ||
+      'Member';
+    const role: 'user' | 'admin' = shouldBeBootstrappedAdmin ? 'admin' : 'user';
+    const id = identity.uid;
+
+    db.prepare(
+      `INSERT INTO users (
+        id, firebase_uid, email, name, password_hash, role, consent_accepted_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, '', ?, NULL, ?, ?)`
+    ).run(id, identity.uid, normalizedEmail, displayName, role, now, now);
+
+    if (role === 'admin') {
+      recordAuditLog({
+        actorUserId: id,
+        actorEmail: normalizedEmail,
+        action: 'ADMIN_BOOTSTRAP_PROVISIONED',
+        targetType: 'user',
+        targetId: id,
+      });
+    }
+
+    return {
+      id,
+      email: normalizedEmail,
+      name: displayName,
+      role,
+      consentAcceptedAt: null,
+      createdAt: now,
     };
   }
-  next();
+
+  let nextRole: 'user' | 'admin' = row.role === 'admin' ? 'admin' : 'user';
+  if (shouldBeBootstrappedAdmin && nextRole !== 'admin') {
+    nextRole = 'admin';
+    db.prepare("UPDATE users SET role = 'admin', updated_at = ? WHERE id = ?").run(now, row.id);
+    recordAuditLog({
+      actorUserId: row.id,
+      actorEmail: normalizedEmail,
+      action: 'ADMIN_BOOTSTRAP_PROMOTED',
+      targetType: 'user',
+      targetId: row.id,
+    });
+  }
+
+  if (row.firebase_uid !== identity.uid) {
+    db.prepare('UPDATE users SET firebase_uid = ?, updated_at = ? WHERE id = ?').run(
+      identity.uid,
+      now,
+      row.id
+    );
+  }
+
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    role: nextRole,
+    consentAcceptedAt: row.consent_accepted_at,
+    createdAt: row.created_at,
+  };
+}
+
+export function createAttachOptionalUser(verifyTokenFn: FirebaseTokenVerifier) {
+  return async (req: AuthedRequest, _res: Response, next: NextFunction): Promise<void> => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      next();
+      return;
+    }
+
+    const rawToken = authHeader.slice(7).trim();
+    if (!rawToken) {
+      next();
+      return;
+    }
+
+    try {
+      const identity = await verifyTokenFn(rawToken);
+      if (identity) {
+        req.user = resolveOrProvisionUser(identity);
+      }
+    } catch {
+      // Leave req.user undefined if token verification fails
+    }
+    next();
+  };
 }
 
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {

@@ -6,15 +6,32 @@ import {
   type AssessmentHistoryItem,
   type UserProfile,
 } from '../lib/api.ts';
+import { deleteCurrentFirebaseUser } from '../lib/firebase.ts';
 import { getProfileByCode } from '../shared/profiles64.ts';
 
-type AuthMode = 'login' | 'register' | 'forgot';
+function formatAuthError(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err) {
+    const code = String((err as { code?: string }).code || '');
+    if (code === 'auth/popup-closed-by-user') {
+      return 'Sign-in was canceled before completion.';
+    }
+    if (code === 'auth/popup-blocked') {
+      return 'Sign-in popup was blocked by your browser. Please allow popups for this site and try again.';
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return 'This domain is not yet authorized in Firebase Authentication settings.';
+    }
+  }
+  return err instanceof Error ? err.message : 'Google sign-in failed.';
+}
 
 export const AccountPage: React.FC = () => {
   const {
     user,
     authToken,
+    authLoading,
     setSession,
+    signInWithGoogle,
     logout,
     navigate,
     profileOverrides,
@@ -23,17 +40,7 @@ export const AccountPage: React.FC = () => {
     siteSettings,
   } = useApp();
 
-  const [mode, setMode] = useState<AuthMode>('login');
-  const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [consentAccepted, setConsentAccepted] = useState(false);
-
-  const [resetStep, setResetStep] = useState<'request' | 'confirm'>('request');
-  const [resetCode, setResetCode] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [devPreviewCode, setDevPreviewCode] = useState<string | null>(null);
-
+  const [consentAccepted, setConsentAccepted] = useState(true);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -74,92 +81,18 @@ export const AccountPage: React.FC = () => {
     };
   }, [authToken]);
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setErrorMsg(null);
-    setInfoMsg(null);
-    try {
-      const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/login', {
-        method: 'POST',
-        body: { email, password },
-      });
-      setSession(res.token, res.user);
-      setPassword('');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Sign-in failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRegister = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGoogleSignIn = async () => {
     if (!consentAccepted) {
-      setErrorMsg('Please review and accept the privacy notice to create an account.');
+      setErrorMsg('Please review and accept the privacy notice before continuing.');
       return;
     }
     setBusy(true);
     setErrorMsg(null);
     setInfoMsg(null);
     try {
-      const res = await apiRequest<{ token: string; user: UserProfile }>('/api/auth/register', {
-        method: 'POST',
-        body: { name, email, password, consentAccepted: true },
-      });
-      setSession(res.token, res.user);
-      setPassword('');
+      await signInWithGoogle(true);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Registration failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRequestReset = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setErrorMsg(null);
-    setInfoMsg(null);
-    setDevPreviewCode(null);
-    try {
-      const res = await apiRequest<{
-        message: string;
-        devPreviewResetCode?: string;
-      }>('/api/auth/forgot-password', {
-        method: 'POST',
-        body: { email },
-      });
-      setInfoMsg(res.message);
-      if (res.devPreviewResetCode) {
-        setDevPreviewCode(res.devPreviewResetCode);
-        setResetCode(res.devPreviewResetCode);
-      }
-      setResetStep('confirm');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to initiate password reset.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCompleteReset = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setErrorMsg(null);
-    setInfoMsg(null);
-    try {
-      await apiRequest('/api/auth/reset-password', {
-        method: 'POST',
-        body: { email, resetCode, newPassword },
-      });
-      setInfoMsg('Password updated. You can now sign in with your new password.');
-      setMode('login');
-      setResetStep('request');
-      setDevPreviewCode(null);
-      setNewPassword('');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Reset failed.');
+      setErrorMsg(formatAuthError(err));
     } finally {
       setBusy(false);
     }
@@ -232,11 +165,17 @@ export const AccountPage: React.FC = () => {
   const handleDeleteAccount = async () => {
     if (!authToken) return;
     setBusy(true);
+    setErrorMsg(null);
     try {
       await apiRequest('/api/account', { method: 'DELETE', token: authToken });
-      setSession(null, null);
+      try {
+        await deleteCurrentFirebaseUser();
+      } catch {
+        // If Firebase requires recent login to purge the Firebase Auth user object, still sign out cleanly
+      }
+      await logout();
       setConfirmDelete(false);
-      setInfoMsg('Your account and saved assessments have been permanently deleted.');
+      setInfoMsg('Your Neuro85 profile and saved assessments have been permanently deleted.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Account deletion failed.');
     } finally {
@@ -244,44 +183,25 @@ export const AccountPage: React.FC = () => {
     }
   };
 
+  if (authLoading) {
+    return (
+      <div className="max-w-lg mx-auto px-4 sm:px-6 py-16">
+        <div className="h-64 bg-white border border-slate-200 rounded-xl animate-pulse" />
+      </div>
+    );
+  }
+
   if (!user) {
     return (
       <div className="max-w-lg mx-auto px-4 sm:px-6 py-12 sm:py-16">
         <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
           <div className="space-y-1.5">
             <h1 className="font-display text-2xl font-bold text-slate-900">
-              {mode === 'login'
-                ? 'Sign in to your account'
-                : mode === 'register'
-                ? 'Create a Neuro85 account'
-                : 'Recover your password'}
+              Sign in to Neuro85
             </h1>
-            <p className="text-sm text-slate-600">
-              Save assessment reports privately across sessions, track changes over time, or manage your personal data.
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Save assessment reports privately across sessions, track longitudinal preferences, and manage your personal data.
             </p>
-          </div>
-
-          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg border border-slate-200">
-            {[
-              { id: 'login' as AuthMode, label: 'Sign In' },
-              { id: 'register' as AuthMode, label: 'Register' },
-              { id: 'forgot' as AuthMode, label: 'Reset Password' },
-            ].map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => {
-                  setMode(tab.id);
-                  setErrorMsg(null);
-                  setInfoMsg(null);
-                }}
-                className={`py-2 text-xs font-semibold rounded-md cursor-pointer ${
-                  mode === tab.id ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
           </div>
 
           {errorMsg && (
@@ -290,181 +210,53 @@ export const AccountPage: React.FC = () => {
             </div>
           )}
           {infoMsg && (
-            <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-800 space-y-1.5">
-              <p>{infoMsg}</p>
-              {devPreviewCode && (
-                <p className="font-mono text-[11px] bg-white border border-blue-200 rounded p-2">
-                  Development preview reset code (no SMTP relay configured): <strong>{devPreviewCode}</strong>
-                </p>
-              )}
+            <div className="p-3 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-800">
+              {infoMsg}
             </div>
           )}
 
-          {mode === 'login' && (
-            <form onSubmit={handleLogin} className="space-y-4">
-              <div className="space-y-1.5">
-                <label htmlFor="login-email" className="block text-xs font-semibold text-slate-700">
-                  Email Address
-                </label>
-                <input
-                  id="login-email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-blue-700"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label htmlFor="login-password" className="block text-xs font-semibold text-slate-700">
-                  Password
-                </label>
-                <input
-                  id="login-password"
-                  type="password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-blue-700"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-400 rounded-lg cursor-pointer"
-              >
-                {busy ? 'Signing in...' : 'Sign In'}
-              </button>
-            </form>
-          )}
+          <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={consentAccepted}
+              onChange={(e) => setConsentAccepted(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700"
+            />
+            <span>
+              I consent to storing my profile and private assessment results in accordance with the Privacy Policy ({siteSettings.privacyJurisdictionNotice}).
+            </span>
+          </label>
 
-          {mode === 'register' && (
-            <form onSubmit={handleRegister} className="space-y-4">
-              <div className="space-y-1.5">
-                <label htmlFor="reg-name" className="block text-xs font-semibold text-slate-700">
-                  Full Name
-                </label>
-                <input
-                  id="reg-name"
-                  type="text"
-                  required
-                  minLength={2}
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-blue-700"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label htmlFor="reg-email" className="block text-xs font-semibold text-slate-700">
-                  Email Address
-                </label>
-                <input
-                  id="reg-email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-blue-700"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label htmlFor="reg-password" className="block text-xs font-semibold text-slate-700">
-                  Password (minimum 8 characters)
-                </label>
-                <input
-                  id="reg-password"
-                  type="password"
-                  required
-                  minLength={8}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-blue-700"
-                />
-              </div>
-              <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={consentAccepted}
-                  onChange={(e) => setConsentAccepted(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700"
-                />
-                <span>
-                  I consent to storing my profile and private assessment results in accordance with the Privacy Policy ({siteSettings.privacyJurisdictionNotice}).
-                </span>
-              </label>
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-400 rounded-lg cursor-pointer"
-              >
-                {busy ? 'Creating Account...' : 'Create Account'}
-              </button>
-            </form>
-          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleGoogleSignIn()}
+            className="w-full inline-flex items-center justify-center gap-3 py-3 px-4 text-sm font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-50 disabled:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+          >
+            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                fill="#4285F4"
+                d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+              />
+              <path
+                fill="#34A853"
+                d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+              />
+              <path
+                fill="#FBBC05"
+                d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+              />
+              <path
+                fill="#EA4335"
+                d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+              />
+            </svg>
+            {busy ? 'Signing in...' : 'Continue with Google'}
+          </button>
 
-          {mode === 'forgot' && resetStep === 'request' && (
-            <form onSubmit={handleRequestReset} className="space-y-4">
-              <div className="space-y-1.5">
-                <label htmlFor="forgot-email" className="block text-xs font-semibold text-slate-700">
-                  Account Email Address
-                </label>
-                <input
-                  id="forgot-email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-blue-700"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-400 rounded-lg cursor-pointer"
-              >
-                {busy ? 'Requesting...' : 'Request Reset Code'}
-              </button>
-            </form>
-          )}
-
-          {mode === 'forgot' && resetStep === 'confirm' && (
-            <form onSubmit={handleCompleteReset} className="space-y-4">
-              <div className="space-y-1.5">
-                <label htmlFor="reset-code" className="block text-xs font-semibold text-slate-700">
-                  Recovery Code
-                </label>
-                <input
-                  id="reset-code"
-                  type="text"
-                  required
-                  value={resetCode}
-                  onChange={(e) => setResetCode(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:border-blue-700"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label htmlFor="reset-new-pw" className="block text-xs font-semibold text-slate-700">
-                  New Password (8+ characters)
-                </label>
-                <input
-                  id="reset-new-pw"
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-blue-700"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busy}
-                className="w-full py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-400 rounded-lg cursor-pointer"
-              >
-                {busy ? 'Updating...' : 'Set New Password'}
-              </button>
-            </form>
-          )}
+          <p className="text-xs text-slate-500 text-center">
+            Secured via Firebase Authentication. Your individual assessment results remain private unless you explicitly create a share link.
+          </p>
         </div>
       </div>
     );

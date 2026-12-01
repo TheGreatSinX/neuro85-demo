@@ -5,6 +5,7 @@ import type {
   ScoringConfig,
 } from '../shared/framework.ts';
 import type { ProfileOverride } from '../shared/profiles64.ts';
+import { getFreshFirebaseIdToken } from './firebase.ts';
 import { handleStaticFallbackRequest } from './staticFallback.ts';
 
 export interface UserProfile {
@@ -109,16 +110,21 @@ export async function apiRequest<T>(
   } = {}
 ): Promise<T> {
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  let bearerToken = options.token ?? null;
+  if (bearerToken) {
+    const fresh = await getFreshFirebaseIdToken().catch(() => null);
+    if (fresh) bearerToken = fresh;
+  }
 
   if (staticPreviewDetected) {
-    return handleStaticFallbackRequest<T>(cleanPath, options);
+    return handleStaticFallbackRequest<T>(cleanPath, { ...options, token: bearerToken });
   }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
-  if (options.token) {
-    headers['Authorization'] = `Bearer ${options.token}`;
+  if (bearerToken) {
+    headers['Authorization'] = `Bearer ${bearerToken}`;
   }
   if (options.assessmentSecret) {
     headers['X-Assessment-Secret'] = options.assessmentSecret;
@@ -137,7 +143,7 @@ export async function apiRequest<T>(
   // instead of Express JSON, switch cleanly to the in-browser development sandbox.
   if (res.status === 405 || !isJson) {
     staticPreviewDetected = true;
-    return handleStaticFallbackRequest<T>(cleanPath, options);
+    return handleStaticFallbackRequest<T>(cleanPath, { ...options, token: bearerToken });
   }
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
