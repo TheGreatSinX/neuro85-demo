@@ -223,12 +223,25 @@ test('Server-side admin verification enforces custom claims, ADMIN_EMAIL, or Fir
     const unauthVerify = await fetch(`${baseUrl}/api/admin/verify-session`, { method: 'POST' });
     assert.equal(unauthVerify.status, 401);
 
-    // Standard verified non-admin user must be denied (403)
+    // Standard verified non-admin user must be denied (403) without leaking admin methods and be recorded in audit_logs
     const regularVerify = await fetch(`${baseUrl}/api/admin/verify-session`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${regularToken}` },
     });
     assert.equal(regularVerify.status, 403);
+    const regularJson = (await regularVerify.json()) as { authorized: boolean; error: string };
+    assert.equal(regularJson.authorized, false);
+    assert.match(regularJson.error, /This action has been recorded\./);
+    assert.doesNotMatch(regularJson.error, /ADMIN_EMAIL|custom claim|Firestore/i);
+
+    const deniedAuditRow = db
+      .prepare(
+        "SELECT action, target_type, actor_user_id FROM audit_logs WHERE actor_user_id = ? AND action = 'ADMIN_ACCESS_DENIED' ORDER BY created_at DESC LIMIT 1"
+      )
+      .get(regularUid) as { action: string; target_type: string; actor_user_id: string } | undefined;
+    assert.ok(deniedAuditRow);
+    assert.equal(deniedAuditRow.action, 'ADMIN_ACCESS_DENIED');
+    assert.equal(deniedAuditRow.target_type, 'admin_console');
 
     // Verified Firebase custom claim succeeds
     const claimVerify = await fetch(`${baseUrl}/api/admin/verify-session`, {

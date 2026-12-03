@@ -150,9 +150,16 @@ export async function handleStaticFallbackRequest<T>(
   if (path === '/api/admin/verify-session' && (method === 'GET' || method === 'POST')) {
     if (!currentUser) throw new Error('Authentication required.');
     if (currentUser.role !== 'admin') {
-      throw new Error(
-        'Administrator privileges required. Static preview sandbox cannot validate backend environment ADMIN_EMAIL.'
-      );
+      simState.auditLogs.unshift({
+        id: makeId('aud'),
+        actorEmail: currentUser.email,
+        action: 'ADMIN_ACCESS_DENIED',
+        targetType: 'admin_console',
+        targetId: '/api/admin/verify-session',
+        details: { reason: 'unauthorized_admin_console_attempt' },
+        createdAt: new Date().toISOString(),
+      });
+      throw new Error('Administrator privileges required. This action has been recorded.');
     }
     return {
       authorized: true,
@@ -302,7 +309,18 @@ export async function handleStaticFallbackRequest<T>(
 
   if (path === '/api/admin/overview' && method === 'GET') {
     if (!currentUser || currentUser.role !== 'admin') {
-      throw new Error('Administrator privileges required.');
+      if (currentUser) {
+        simState.auditLogs.unshift({
+          id: makeId('aud'),
+          actorEmail: currentUser.email,
+          action: 'ADMIN_ACCESS_DENIED',
+          targetType: 'admin_console',
+          targetId: '/api/admin/overview',
+          details: { reason: 'unauthorized_admin_console_attempt' },
+          createdAt: new Date().toISOString(),
+        });
+      }
+      throw new Error('Administrator privileges required. This action has been recorded.');
     }
     return {
       stats: {

@@ -7,6 +7,7 @@ import {
   createAttachOptionalUser,
   createRateLimiter,
   generateOpaqueToken,
+  getClientIp,
   hashToken,
   recordAuditLog,
   requireAuth,
@@ -132,9 +133,20 @@ export function createApiRouter(options?: {
       checkFirestoreAdmin: options?.checkFirestoreAdmin,
     });
     if (!verification.authorized || !verification.user) {
+      recordAuditLog({
+        actorUserId: req.user.id,
+        actorEmail: req.user.email,
+        action: 'ADMIN_ACCESS_DENIED',
+        targetType: 'admin_console',
+        targetId: req.originalUrl || req.path,
+        details: {
+          ip: getClientIp(req),
+          method: req.method,
+          emailVerified: req.firebaseIdentity?.emailVerified ?? false,
+        },
+      });
       res.status(403).json({
-        error:
-          'Administrator privileges required. Access is restricted to verified Firebase custom claims, Firestore admin records, or the designated ADMIN_EMAIL.',
+        error: 'Administrator privileges required. This action has been recorded.',
       });
       return;
     }
@@ -443,10 +455,21 @@ export function createApiRouter(options?: {
       checkFirestoreAdmin: options?.checkFirestoreAdmin,
     });
     if (!verification.authorized || !verification.user) {
+      recordAuditLog({
+        actorUserId: req.user?.id ?? null,
+        actorEmail: req.user?.email ?? null,
+        action: 'ADMIN_ACCESS_DENIED',
+        targetType: 'admin_console',
+        targetId: req.originalUrl || req.path,
+        details: {
+          ip: getClientIp(req),
+          method: req.method,
+          emailVerified: req.firebaseIdentity?.emailVerified ?? false,
+        },
+      });
       res.status(403).json({
         authorized: false,
-        error:
-          'Administrator privileges required. Sign in with an account holding a verified Firebase admin claim, a Firestore /admins record, or the configured ADMIN_EMAIL.',
+        error: 'Administrator privileges required. This action has been recorded.',
       });
       return;
     }

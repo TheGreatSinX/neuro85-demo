@@ -181,8 +181,8 @@ export const AdminPage: React.FC = () => {
           </h1>
           <p className="text-sm text-slate-600 leading-relaxed">
             {!user
-              ? 'Sign in with a verified Google administrator account to access the Neuro85 administration console.'
-              : `Signed in as ${user.email}. Administrative access is validated server-side via Firebase custom claims, Firestore admin records, or the designated ADMIN_EMAIL environment variable.`}
+              ? 'Sign in with an authorized administrator account to access the Neuro85 administration console.'
+              : 'Access to this administration console is restricted to authorized administrators.'}
           </p>
 
           {signInError && (
@@ -942,6 +942,9 @@ export const AdminPage: React.FC = () => {
                         <div className="text-slate-500">
                           {log.actorEmail || 'System'} · {log.targetType}
                           {log.targetId ? ` (${log.targetId})` : ''}
+                          {log.details && typeof log.details.ip === 'string'
+                            ? ` · IP: ${log.details.ip}`
+                            : ''}
                         </div>
                       </div>
                       <span className="font-mono text-slate-400 tabular-nums shrink-0">
